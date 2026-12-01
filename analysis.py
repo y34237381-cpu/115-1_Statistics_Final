@@ -1,379 +1,358 @@
-# -*- coding: utf-8 -*-
-"""
-Soil respiration (Rs) in forests vs. grasslands -- SRDB v5
-=============================================================
-Statistics final project:
-  Q1. Within the overlapping MAT range, does annual Rs differ between Forest and Grassland?
-  Q2. Do sites with higher mean annual temperature (MAT) have higher annual Rs?
-  Q3. Is the strength of the MAT-Rs relationship different between Forest and Grassland?
-
-Usage (VS Code, .py or .ipynb):
-  Put this file and `srdb-data-V5.csv` in the same folder, then run it from that folder.
-  Figures are saved to ./output_figures/ (PNG, 300 dpi); all results are printed to the console.
-"""
+# 生態系與氣候對土壤呼吸的影響：以 SRDB v5 分析森林與草地
 
 import os
-import re
 import numpy as np
 import pandas as pd
-import seaborn as sns
 import matplotlib.pyplot as plt
+import seaborn as sns
 from scipy import stats
 
-# --------------------------------------------------------------------------
-# 0. Global settings
-# --------------------------------------------------------------------------
-ALPHA = 0.05
-OUT_DIR = "output_figures"
-os.makedirs(OUT_DIR, exist_ok=True)
+os.makedirs("output_figures", exist_ok=True)
+sns.set_theme(style="whitegrid")
 
-COLORS = {"Forest": "#2E7D32", "Grassland": "#EF6C00"}   # fixed colors for the two ecosystems
-ORDER = ["Forest", "Grassland"]
-sns.set_theme(style="whitegrid", context="notebook")
-pd.set_option("display.width", 200)
-pd.set_option("display.float_format", lambda x: f"{x:,.3f}")
+alpha = 0.05
+B = 10000      # bootstrap 次數
+SEED = 42      # 固定 random seed
+color = {"Forest": "#2E7D32", "Grassland": "#EF6C00"}
+eco_list = ["Forest", "Grassland"]
 
 
-def banner(text):
-    """Print a clearly visible section header."""
-    print("\n" + "=" * 78)
-    print(text)
-    print("=" * 78)
+# =========================================================
+# 讀資料、篩選
+# =========================================================
+print("=" * 60)
+print("資料篩選")
+print("=" * 60)
 
+df = pd.read_csv("srdb-data-V5.csv",
+                 na_values=["NA", "NaN", "", "-9999"],
+                 keep_default_na=False,
+                 low_memory=False)
+print("原始資料:", len(df))
 
-def fmt_p(p):
-    """Format a p-value for printing."""
-    return "< 1e-300" if p == 0 else (f"{p:.4g}" if p >= 1e-4 else f"{p:.3e}")
-
-
-def decision(p):
-    return "Reject H0" if p < ALPHA else "Fail to reject H0"
-
-
-# --------------------------------------------------------------------------
-# 1. Load data and filter (print the number of records after each step)
-# --------------------------------------------------------------------------
-banner("STEP 1. Data filtering")
-
-# IMPORTANT: keep_default_na=False.
-# pandas' default NA list includes the string "None", which would turn every
-# Manipulation == "None" (the un-manipulated control) into NaN.
-# So we switch the defaults off and list the missing-value markers ourselves.
-df = pd.read_csv(
-    "srdb-data-V5.csv",
-    na_values=["NA", "NaN", "", "-9999"],
-    keep_default_na=False,
-    low_memory=False,
-)
-
-n0 = len(df)
-print(f"[1.1] Raw records                                      : {n0:>6,}")
-
-# 1.2 Keep Forest / Grassland (ignore case and surrounding whitespace)
+# (1) 只留森林跟草地（有些寫法有空白或大小寫不同）
 df["Ecosystem_type"] = df["Ecosystem_type"].astype("string").str.strip().str.title()
-df = df[df["Ecosystem_type"].isin(ORDER)].copy()
-print(f"[1.2] Ecosystem_type in {{Forest, Grassland}}            : {len(df):>6,}")
+df = df[df["Ecosystem_type"].isin(eco_list)]
+print("只保留森林與草地:", len(df))
 
-# 1.3 Keep un-manipulated controls only
-manip = df["Manipulation"].astype("string").str.strip().str.lower()
-df = df[manip == "none"].copy()
-print(f"[1.3] Manipulation == 'None'                           : {len(df):>6,}")
+# (2) 只留沒有人為處理的 (Manipulation == None)
+df = df[df["Manipulation"].astype("string").str.strip().str.lower() == "none"]
+print("排除有人為處理:", len(df))
 
-# 1.4 Remove flagged / duplicated records
-#     Quality_flag may hold several flags, e.g. "Q03,Q10" or "Q01, Q11".
-#     "Q1[0-4]" matches Q10-Q14 exactly and does NOT match e.g. Q16 or Q1.
-flag_bad = df["Quality_flag"].astype("string").str.contains(r"Q1[0-4]", regex=True, na=False)
-dup_bad = df["Duplicate_record"].notna()
-df = df[~(flag_bad | dup_bad)].copy()
-print(f"[1.4] Drop Quality_flag Q10-Q14 or Duplicate_record     : {len(df):>6,}"
-      f"   (flagged: {int(flag_bad.sum())}, duplicate: {int(dup_bad.sum())})")
+# (3) 品質旗標有 Q10~Q14 的、或是標示重複的，都刪掉
+# Quality_flag 有時候一格有好幾個旗標 (例如 "Q03,Q10")
+bad_flag = df["Quality_flag"].astype("string").str.contains(r"Q1[0-4]", na=False)
+bad_dup = df["Duplicate_record"].notna()
+print("  (品質旗標有問題:", bad_flag.sum(), "筆, 標為重複:", bad_dup.sum(), "筆, 兩個有重疊)")
+df = df[~(bad_flag | bad_dup)]
+print("排除品質有問題或重複:", len(df))
 
-# 1.5 Remove alkali-absorption (soda lime) measurements
-meth = df["Meas_method"].astype("string")
-alk_bad = meth.str.contains("alkali absorption|soda lime", case=False, regex=True, na=False)
-df = df[~alk_bad].copy()
-print(f"[1.5] Drop 'Alkali absorption' / 'soda lime'            : {len(df):>6,}   (removed: {int(alk_bad.sum())})")
+# (4) 鹼液吸收法 (資料說明建議排除)
+bad_method = df["Meas_method"].astype("string").str.contains("alkali absorption|soda lime",
+                                                               case=False, na=False)
+df = df[~bad_method]
+print("排除鹼液吸收法:", len(df))
 
-# 1.6 Remove missing / invalid values (Rs must be > 0 so that log(Rs) exists)
-df = df.dropna(subset=["Rs_annual", "MAT", "Ecosystem_type"]).copy()
-df["Rs_annual"] = pd.to_numeric(df["Rs_annual"], errors="coerce")
-df["MAT"] = pd.to_numeric(df["MAT"], errors="coerce")
+df_step4 = df.copy()   # 算缺值比例
+
+# (5) 缺 MAT 或 Rs_annual 的刪掉，Rs_annual 不是正的也刪掉（要取 log）
+print("  (Rs_annual <= 0 的有", (df["Rs_annual"] <= 0).sum(), "筆)")
 df = df.dropna(subset=["Rs_annual", "MAT"])
-df = df[df["Rs_annual"] > 0].copy()
-print(f"[1.6] Non-missing Rs_annual, MAT; Rs_annual > 0         : {len(df):>6,}")
-
-print("\nRecords left per ecosystem type:")
-print(df["Ecosystem_type"].value_counts().reindex(ORDER).to_string())
+df = df[df["Rs_annual"] > 0]
+print("排除缺值與呼吸量不為正:", len(df))
+print(df["Ecosystem_type"].value_counts().to_string())
 
 
-# --------------------------------------------------------------------------
-# 2. Site-level aggregation (repeated measurements at one place are NOT independent)
-# --------------------------------------------------------------------------
-banner("STEP 2. Site-level aggregation")
+# =========================================================
+# 合併成樣區
+# =========================================================
+print()
+print("=" * 60)
+print("合併成樣區")
+print("=" * 60)
 
-# Site key = rounded (lat, lon) + ecosystem type; fall back to Site_ID if coordinates are missing.
+# 座標(取到小數點後3位) + 生態系 當作樣區的 key
 has_xy = df["Latitude"].notna() & df["Longitude"].notna()
-key_xy = (
-    df["Latitude"].round(3).astype("string") + "_"
-    + df["Longitude"].round(3).astype("string") + "_"
-    + df["Ecosystem_type"]
-)
+key_xy = (df["Latitude"].round(3).astype("string") + "_" +
+          df["Longitude"].round(3).astype("string") + "_" + df["Ecosystem_type"])
 key_id = "SITEID_" + df["Site_ID"].astype("string") + "_" + df["Ecosystem_type"]
 df["site_key"] = key_xy.where(has_xy, key_id)
+print("用座標:", has_xy.sum(), "筆, 沒座標改用 Site_ID:", (~has_xy).sum(), "筆")
 
-n_no_key = int(df["site_key"].isna().sum())
-print(f"Records using lat/lon key: {int(has_xy.sum()):,}; "
-      f"fallback to Site_ID: {int((~has_xy).sum()):,}; "
-      f"records with no usable key (dropped): {n_no_key:,}")
-df = df.dropna(subset=["site_key"])
+# 同一個樣區各年取平均
+sites = df.groupby("site_key").agg(eco=("Ecosystem_type", "first"),
+                                   Rs=("Rs_annual", "mean"),
+                                   MAT=("MAT", "mean"),
+                                   MAP=("MAP", "mean"),
+                                   lat=("Latitude", "mean"),
+                                   n_rec=("Rs_annual", "size")).reset_index()
+sites["lnRs"] = np.log(sites["Rs"])
 
-sites = (
-    df.groupby("site_key", as_index=False)
-      .agg(Ecosystem_type=("Ecosystem_type", "first"),
-           Rs_annual=("Rs_annual", "mean"),
-           MAT=("MAT", "mean"),
-           n_records=("Rs_annual", "size"),
-           n_studies=("Study_number", "nunique"))
-)
-sites["log_Rs"] = np.log(sites["Rs_annual"])
+print("樣區數:", len(sites))
+print(sites["eco"].value_counts().to_string())
+print("平均每個樣區有", round(sites["n_rec"].mean(), 2), "筆紀錄, 最多", sites["n_rec"].max(), "筆")
 
-print(f"\nRecords before aggregation : {len(df):,}")
-print(f"Independent sites after    : {len(sites):,}")
-print("\nIndependent sites per ecosystem (n):")
-print(sites["Ecosystem_type"].value_counts().reindex(ORDER).to_string())
-print(f"\nMean records per site: {sites['n_records'].mean():.2f}  (max {sites['n_records'].max()})")
-
-forest = sites[sites["Ecosystem_type"] == "Forest"]
-grass = sites[sites["Ecosystem_type"] == "Grassland"]
-if len(forest) < 4 or len(grass) < 4:
-    raise SystemExit("Too few sites in one group for the planned tests.")
+forest = sites[sites["eco"] == "Forest"]
+grass = sites[sites["eco"] == "Grassland"]
 
 
-# --------------------------------------------------------------------------
-# 3. Descriptive statistics and figures
-# --------------------------------------------------------------------------
-banner("STEP 3. Descriptive statistics and figures")
-
-
-def describe(x):
-    q1, q3 = np.percentile(x, [25, 75])
-    return pd.Series({"n": len(x), "Mean": x.mean(), "SD": x.std(ddof=1),
-                      "Median": np.median(x), "IQR": q3 - q1})
-
+# =========================================================
+# 敘述性統計跟圖
+# =========================================================
+print()
+print("=" * 60)
+print("3. 敘述性統計")
+print("=" * 60)
 
 rows = []
-for eco in ORDER:
-    sub = sites[sites["Ecosystem_type"] == eco]
-    for var in ["Rs_annual", "log_Rs", "MAT"]:
-        s = describe(sub[var])
-        s.name = (eco, var)
-        rows.append(s)
-desc = pd.DataFrame(rows)
-desc.index = pd.MultiIndex.from_tuples(desc.index, names=["Ecosystem", "Variable"])
-desc["n"] = desc["n"].astype(int)
-print(desc.to_string())
+for eco in eco_list:
+    sub = sites[sites["eco"] == eco]
+    for v in ["Rs", "lnRs", "MAT"]:
+        x = sub[v]
+        q1, q3 = np.percentile(x, [25, 75])
+        rows.append([eco, v, len(x), x.mean(), x.std(ddof=1), x.median(), q3 - q1])
+desc = pd.DataFrame(rows, columns=["生態系", "變數", "n", "Mean", "SD", "Median", "IQR"])
+print(desc.round(3).to_string(index=False))
 
-# ---- Fig 1: distributions (rows = variable, columns = ecosystem) -----------
-fig, axes = plt.subplots(2, 2, figsize=(11, 8))
-for j, eco in enumerate(ORDER):
-    sub = sites[sites["Ecosystem_type"] == eco]
-    sns.histplot(sub["Rs_annual"], kde=True, bins=25, color=COLORS[eco], ax=axes[0, j])
-    axes[0, j].set_title(f"{eco} (n = {len(sub)})")
-    axes[0, j].set_xlabel(r"Annual Rs (g C m$^{-2}$ yr$^{-1}$)")
-    axes[0, j].set_ylabel("Number of sites")
-    sns.histplot(sub["log_Rs"], kde=True, bins=25, color=COLORS[eco], ax=axes[1, j])
-    axes[1, j].set_title(f"{eco} (n = {len(sub)})")
-    axes[1, j].set_xlabel("ln(Annual Rs)")
-    axes[1, j].set_ylabel("Number of sites")
-fig.suptitle("Distribution of annual soil respiration by ecosystem type", fontsize=14)
+# 直方圖 + KDE （上面 Rs, 下面 ln(Rs)）
+fig, ax = plt.subplots(2, 2, figsize=(11, 8))
+for j, eco in enumerate(eco_list):
+    sub = sites[sites["eco"] == eco]
+    sns.histplot(sub["Rs"], kde=True, bins=25, color=color[eco], ax=ax[0, j])
+    ax[0, j].set_title(f"{eco} (n = {len(sub)})")
+    ax[0, j].set_xlabel("Annual Rs (g C m$^{-2}$ yr$^{-1}$)")
+    ax[0, j].set_ylabel("Number of sites")
+    sns.histplot(sub["lnRs"], kde=True, bins=25, color=color[eco], ax=ax[1, j])
+    ax[1, j].set_title(f"{eco} (n = {len(sub)})")
+    ax[1, j].set_xlabel("ln(Annual Rs)")
+    ax[1, j].set_ylabel("Number of sites")
+fig.suptitle("Distribution of annual soil respiration by ecosystem type")
 fig.tight_layout()
-fig.savefig(os.path.join(OUT_DIR, "fig1_distributions.png"), dpi=300)
+fig.savefig("output_figures/fig1_distributions.png", dpi=300)
 plt.close(fig)
 
-# ---- Fig 2: boxplots --------------------------------------------------------
-fig, axes = plt.subplots(1, 2, figsize=(10, 5))
-sns.boxplot(data=sites, x="Ecosystem_type", y="Rs_annual", order=ORDER, palette=COLORS,
-            hue="Ecosystem_type", legend=False, ax=axes[0],
-            flierprops=dict(marker="o", markersize=4, markerfacecolor="black"))
-axes[0].set_xlabel("Ecosystem type")
-axes[0].set_ylabel(r"Annual Rs (g C m$^{-2}$ yr$^{-1}$)")
-axes[0].set_title("Annual Rs (raw scale)")
-sns.boxplot(data=sites, x="Ecosystem_type", y="log_Rs", order=ORDER, palette=COLORS,
-            hue="Ecosystem_type", legend=False, ax=axes[1],
-            flierprops=dict(marker="o", markersize=4, markerfacecolor="black"))
-axes[1].set_xlabel("Ecosystem type")
-axes[1].set_ylabel("ln(Annual Rs)")
-axes[1].set_title("ln(Annual Rs)")
-fig.suptitle("Boxplots of annual soil respiration (line = median, dots = outliers)", fontsize=13)
+# 箱形圖
+fig, ax = plt.subplots(1, 2, figsize=(10, 5))
+sns.boxplot(data=sites, x="eco", y="Rs", order=eco_list, hue="eco", palette=color,
+            legend=False, ax=ax[0], flierprops=dict(marker="o", markersize=4, markerfacecolor="black"))
+ax[0].set_title("Annual Rs (raw scale)")
+ax[0].set_xlabel("Ecosystem type")
+ax[0].set_ylabel("Annual Rs (g C m$^{-2}$ yr$^{-1}$)")
+sns.boxplot(data=sites, x="eco", y="lnRs", order=eco_list, hue="eco", palette=color,
+            legend=False, ax=ax[1], flierprops=dict(marker="o", markersize=4, markerfacecolor="black"))
+ax[1].set_title("ln(Annual Rs)")
+ax[1].set_xlabel("Ecosystem type")
+ax[1].set_ylabel("ln(Annual Rs)")
+fig.suptitle("Boxplots of annual soil respiration (line = median, dots = outliers)")
 fig.tight_layout()
-fig.savefig(os.path.join(OUT_DIR, "fig2_boxplots.png"), dpi=300)
+fig.savefig("output_figures/fig2_boxplots.png", dpi=300)
 plt.close(fig)
 
-# ---- Fig 3: MAT vs Rs with OLS lines and 95% CI bands -----------------------
-fig, axes = plt.subplots(1, 2, figsize=(12, 5.2))
-for ax, yvar, ylab in [(axes[0], "Rs_annual", r"Annual Rs (g C m$^{-2}$ yr$^{-1}$)"),
-                       (axes[1], "log_Rs", "ln(Annual Rs)")]:
-    for eco in ORDER:
-        sub = sites[sites["Ecosystem_type"] == eco]
-        sns.regplot(data=sub, x="MAT", y=yvar, ci=95, color=COLORS[eco], ax=ax,
-                    scatter_kws=dict(s=22, alpha=0.55), line_kws=dict(linewidth=2),
-                    label=f"{eco} (n = {len(sub)})")
-    sns.regplot(data=sites, x="MAT", y=yvar, ci=95, scatter=False, color="black", ax=ax,
-                line_kws=dict(linewidth=2, linestyle="--"), label=f"Overall (n = {len(sites)})")
-    ax.set_xlabel("Mean annual temperature, MAT (\u00b0C)")
-    ax.set_ylabel(ylab)
-    ax.legend(loc="upper left", fontsize=9)
-axes[0].set_title("MAT vs. annual Rs")
-axes[1].set_title("MAT vs. ln(annual Rs)")
-fig.suptitle("Temperature and soil respiration (OLS lines with 95% confidence bands)", fontsize=13)
+
+# =========================================================
+# 檢查常態跟變異數
+# =========================================================
+print()
+print("=" * 60)
+print("Shapiro-Wilk / Levene")
+print("=" * 60)
+
+for eco in eco_list:
+    sub = sites[sites["eco"] == eco]
+    for v in ["Rs", "lnRs"]:
+        W, p = stats.shapiro(sub[v])
+        print(f"Shapiro-Wilk  {eco:10s} {v:5s} n={len(sub)}  W={W:.3f}  p={p:.3g}")
+
+lev, p_lev = stats.levene(forest["lnRs"], grass["lnRs"], center="median")
+print(f"Levene (median) 兩組 ln(Rs): 統計量={lev:.2f}, p={p_lev:.3g}")
+
+# Figure 3: Q-Q plot
+fig, ax = plt.subplots(2, 2, figsize=(10, 9))
+for i, eco in enumerate(eco_list):
+    sub = sites[sites["eco"] == eco]
+    for j, (v, name) in enumerate([("Rs", "Annual Rs"), ("lnRs", "ln(Annual Rs)")]):
+        stats.probplot(sub[v], dist="norm", plot=ax[i, j])
+        pts, line = ax[i, j].get_lines()
+        pts.set_markerfacecolor(color[eco])
+        pts.set_markeredgecolor(color[eco])
+        pts.set_markersize(4)
+        line.set_color("black")
+        ax[i, j].set_title(f"{eco}: {name}")
+        ax[i, j].set_xlabel("Theoretical quantiles")
+        ax[i, j].set_ylabel("Sample quantiles")
+fig.suptitle("Normal Q-Q plots")
 fig.tight_layout()
-fig.savefig(os.path.join(OUT_DIR, "fig3_mat_vs_rs.png"), dpi=300)
+fig.savefig("output_figures/fig4_qqplots.png", dpi=300)
 plt.close(fig)
-print("\nSaved: fig1_distributions.png, fig2_boxplots.png, fig3_mat_vs_rs.png")
 
-
-# --------------------------------------------------------------------------
-# 4. Checking assumptions
-# --------------------------------------------------------------------------
-banner("STEP 4. Assumption checks")
-
-print("Shapiro-Wilk normality test (H0: data are normally distributed)")
-sw_rows = []
-for eco in ORDER:
-    sub = sites[sites["Ecosystem_type"] == eco]
-    for var in ["Rs_annual", "log_Rs"]:
-        W, p = stats.shapiro(sub[var])
-        sw_rows.append({"Ecosystem": eco, "Variable": var, "n": len(sub),
-                        "W": W, "p-value": fmt_p(p), "Normal at 0.05?": "Yes" if p >= ALPHA else "No"})
-print(pd.DataFrame(sw_rows).to_string(index=False))
-
-fig, axes = plt.subplots(2, 2, figsize=(10, 9))
-for i, eco in enumerate(ORDER):
-    sub = sites[sites["Ecosystem_type"] == eco]
-    for j, (var, lab) in enumerate([("Rs_annual", "Annual Rs"), ("log_Rs", "ln(Annual Rs)")]):
-        ax = axes[i, j]
-        stats.probplot(sub[var], dist="norm", plot=ax)
-        ax.get_lines()[0].set_markerfacecolor(COLORS[eco])
-        ax.get_lines()[0].set_markeredgecolor(COLORS[eco])
-        ax.get_lines()[0].set_markersize(4)
-        ax.get_lines()[1].set_color("black")
-        ax.set_title(f"{eco}: {lab}")
-        ax.set_xlabel("Theoretical quantiles")
-        ax.set_ylabel("Sample quantiles")
-fig.suptitle("Normal Q-Q plots", fontsize=14)
-fig.tight_layout()
-fig.savefig(os.path.join(OUT_DIR, "fig4_qqplots.png"), dpi=300)
-plt.close(fig)
-print("Saved: fig4_qqplots.png")
-
-lev_stat, lev_p = stats.levene(forest["log_Rs"], grass["log_Rs"], center="median")
-print("\nLevene test on ln(Rs) (H0: equal variances; center = median)")
-print(f"  statistic = {lev_stat:.4f}, p-value = {fmt_p(lev_p)}  ->  "
-      f"{'variances differ' if lev_p < ALPHA else 'no evidence that variances differ'} at alpha = {ALPHA}")
-print(f"  (Welch's t-test is used in Q1 either way, so equal variances are not required.)")
-
-
-# --------------------------------------------------------------------------
-# Helper: Fisher z confidence interval for a Pearson correlation
-# --------------------------------------------------------------------------
-def fisher_ci(r, n, alpha=ALPHA):
-    z = np.arctanh(r)
-    se = 1.0 / np.sqrt(n - 3)
-    zc = stats.norm.ppf(1 - alpha / 2)
-    return np.tanh(z - zc * se), np.tanh(z + zc * se)
-
-
-# --------------------------------------------------------------------------
-# 5. Q1: Forest vs Grassland in the overlapping MAT range
-# --------------------------------------------------------------------------
-banner("STEP 5. Q1: Forest vs Grassland within the overlapping MAT range (two-tailed)")
+# =========================================================
+# 問題一：重疊溫度範圍內，森林 vs 草地 
+# =========================================================
+print()
+print("=" * 60)
+print("研究問題 1")
+print("=" * 60)
 
 lo = max(forest["MAT"].min(), grass["MAT"].min())
 hi = min(forest["MAT"].max(), grass["MAT"].max())
-print(f"MAT range  Forest: [{forest['MAT'].min():.2f}, {forest['MAT'].max():.2f}] \u00b0C")
-print(f"MAT range  Grassland: [{grass['MAT'].min():.2f}, {grass['MAT'].max():.2f}] \u00b0C")
-print(f"Overlapping MAT interval: [{lo:.2f}, {hi:.2f}] \u00b0C")
+print(f"森林 MAT 範圍 {forest['MAT'].min():.2f} ~ {forest['MAT'].max():.2f}")
+print(f"草地 MAT 範圍 {grass['MAT'].min():.2f} ~ {grass['MAT'].max():.2f}")
+print(f"重疊區間 [{lo:.2f}, {hi:.2f}]")
 
-f_ov = forest[(forest["MAT"] >= lo) & (forest["MAT"] <= hi)]
-g_ov = grass[(grass["MAT"] >= lo) & (grass["MAT"] <= hi)]
-n1, n2 = len(f_ov), len(g_ov)
-print(f"Sites in the overlap: Forest n = {n1}, Grassland n = {n2}")
+f_in = forest[(forest["MAT"] >= lo) & (forest["MAT"] <= hi)]
+g_in = grass[(grass["MAT"] >= lo) & (grass["MAT"] <= hi)]
+n1, n2 = len(f_in), len(g_in)
+print(f"重疊區間內樣區數: 森林 {n1} (全部 {len(forest)}), 草地 {n2}")
 
-if n1 < 3 or n2 < 3:
-    print("Too few sites in the overlap for a reliable test; skipping Q1 tests.")
+a = f_in["lnRs"].to_numpy()
+b = g_in["lnRs"].to_numpy()
+
+# Welch t test
+t, p = stats.ttest_ind(a, b, equal_var=False)
+v1, v2 = a.var(ddof=1), b.var(ddof=1)
+se = np.sqrt(v1 / n1 + v2 / n2)
+df_w = (v1 / n1 + v2 / n2) ** 2 / ((v1 / n1) ** 2 / (n1 - 1) + (v2 / n2) ** 2 / (n2 - 1))
+diff = a.mean() - b.mean()
+tc = stats.t.ppf(1 - alpha / 2, df_w)
+ci_lo, ci_hi = diff - tc * se, diff + tc * se
+
+print(f"ln(Rs) 平均: 森林 {a.mean():.4f}, 草地 {b.mean():.4f}")
+print(f"平均差 (森林-草地) = {diff:.4f}, 95% CI [{ci_lo:.4f}, {ci_hi:.4f}]")
+print(f"Welch t = {t:.4f}, df = {df_w:.2f}, p = {p:.4g}")
+print(f"還原: 幾何平均比值 = {np.exp(diff):.3f}, 95% CI [{np.exp(ci_lo):.3f}, {np.exp(ci_hi):.3f}]")
+print(f"原始 Rs 中位數: 森林 {f_in['Rs'].median():.1f}, 草地 {g_in['Rs'].median():.1f}")
+
+
+# =========================================================
+# 問題二：MAT 跟 ln(Rs) 的相關，bootstrap  
+# =========================================================
+print()
+print("=" * 60)
+print("研究問題 2")
+print("=" * 60)
+
+x = sites["MAT"].to_numpy()
+y = sites["lnRs"].to_numpy()
+n = len(x)
+
+r_obs = np.corrcoef(x, y)[0, 1]
+
+# bootstrap：把 (MAT, ln Rs) 成對重抽 n 個，重算 r，重複 B 次
+rng = np.random.default_rng(SEED)
+r_boot = np.zeros(B)
+for i in range(B):
+    idx = rng.integers(0, n, n)
+    r_boot[i] = np.corrcoef(x[idx], y[idx])[0, 1]
+
+r_lo, r_hi = np.percentile(r_boot, [2.5, 97.5])
+print(f"n = {n}")
+print(f"Pearson r = {r_obs:.4f}, r^2 = {r_obs ** 2:.4f}")
+print(f"Bootstrap SE = {r_boot.std(ddof=1):.4f}")
+print(f"Bootstrap 95% CI = [{r_lo:.4f}, {r_hi:.4f}]")
+if r_lo > 0 or r_hi < 0:
+    print("區間不含 0 -> 拒絕 H0: rho = 0")
 else:
-    a, b = f_ov["log_Rs"].to_numpy(), g_ov["log_Rs"].to_numpy()
-    print("\nH0: mean ln(Rs) of Forest = mean ln(Rs) of Grassland   |   H1: they differ")
+    print("區間含 0 -> 無法拒絕 H0")
 
-    # Welch t-test (scipy) + manual Welch-Satterthwaite df and CI
-    t_stat, p_t = stats.ttest_ind(a, b, equal_var=False)
-    v1, v2 = a.var(ddof=1), b.var(ddof=1)
-    se = np.sqrt(v1 / n1 + v2 / n2)
-    df_w = (v1 / n1 + v2 / n2) ** 2 / ((v1 / n1) ** 2 / (n1 - 1) + (v2 / n2) ** 2 / (n2 - 1))
-    diff = a.mean() - b.mean()
-    tc = stats.t.ppf(1 - ALPHA / 2, df_w)
-    ci_lo, ci_hi = diff - tc * se, diff + tc * se
+# 每高 1 度，Rs 多幾 %：ln(Rs) 對 MAT 做 OLS
+fit = stats.linregress(x, y)
+print(f"OLS 斜率 = {fit.slope:.4f}  -> 每高 1 度約增 {(np.exp(fit.slope) - 1) * 100:.1f}%")
+for eco in eco_list:
+    sub = sites[sites["eco"] == eco]
+    f2 = stats.linregress(sub["MAT"], sub["lnRs"])
+    print(f"   {eco}: 斜率 = {f2.slope:.4f} -> 每度約增 {(np.exp(f2.slope) - 1) * 100:.1f}%")
 
-    print("\nWelch two-sample t-test on ln(Rs)")
-    print(f"  mean ln(Rs): Forest = {a.mean():.4f}, Grassland = {b.mean():.4f}")
-    print(f"  mean difference (Forest - Grassland) = {diff:.4f}")
-    print(f"  t = {t_stat:.4f}, df (Welch-Satterthwaite) = {df_w:.2f}, two-tailed p = {fmt_p(p_t)}")
-    print(f"  95% CI of the difference: [{ci_lo:.4f}, {ci_hi:.4f}]")
-    print(f"  Decision at alpha = {ALPHA}: {decision(p_t)}")
-    print("\n  Back-transformed to the original scale (ratio of geometric means):")
-    print(f"  Forest / Grassland ratio = {np.exp(diff):.3f}   95% CI [{np.exp(ci_lo):.3f}, {np.exp(ci_hi):.3f}]")
-
-    # Mann-Whitney U as a sensitivity check
-    u_stat, p_u = stats.mannwhitneyu(a, b, alternative="two-sided")
-    print("\nMann-Whitney U test (sensitivity check, no normality needed)")
-    print(f"  U = {u_stat:.1f}, two-tailed p = {fmt_p(p_u)}  ->  {decision(p_u)}")
-    print(f"  Medians of raw Rs in the overlap: Forest = {f_ov['Rs_annual'].median():.1f}, "
-          f"Grassland = {g_ov['Rs_annual'].median():.1f} g C m^-2 yr^-1")
-
-
-# --------------------------------------------------------------------------
-# 6. Q2: MAT vs ln(Rs), all independent sites
-# --------------------------------------------------------------------------
-banner("STEP 6. Q2: MAT and ln(Rs), all independent sites (two-tailed)")
-
-n_all = len(sites)
-r, p_r = stats.pearsonr(sites["MAT"], sites["log_Rs"])
-rl, rh = fisher_ci(r, n_all)
-t_r = r * np.sqrt(n_all - 2) / np.sqrt(1 - r ** 2)
-df_r = n_all - 2
-p_t_r = 2 * stats.t.sf(abs(t_r), df_r)
-
-print("H0: rho = 0   |   H1: rho != 0")
-print(f"  n = {n_all}")
-print(f"  Pearson r = {r:.4f}   (r^2 = {r**2:.4f})")
-print(f"  95% CI (Fisher z) = [{rl:.4f}, {rh:.4f}]")
-print(f"  t = {t_r:.4f}, df = {df_r}, two-tailed p = {fmt_p(p_t_r)}   (scipy p = {fmt_p(p_r)})")
-print(f"  Decision at alpha = {ALPHA}: {decision(p_t_r)}")
-
-rho_s, p_s = stats.spearmanr(sites["MAT"], sites["log_Rs"])
-print("\nSpearman rank correlation (sensitivity check)")
-print(f"  rho_s = {rho_s:.4f}, two-tailed p = {fmt_p(p_s)}  ->  {decision(p_s)}")
+# 散點圖 + OLS 線
+fig, ax = plt.subplots(1, 2, figsize=(12, 5.2))
+for k, (v, lab) in enumerate([("Rs", "Annual Rs (g C m$^{-2}$ yr$^{-1}$)"), ("lnRs", "ln(Annual Rs)")]):
+    for eco in eco_list:
+        sub = sites[sites["eco"] == eco]
+        sns.regplot(data=sub, x="MAT", y=v, ci=95, color=color[eco], ax=ax[k],
+                    scatter_kws=dict(s=22, alpha=0.55), line_kws=dict(linewidth=2),
+                    label=f"{eco} (n = {len(sub)})")
+    sns.regplot(data=sites, x="MAT", y=v, ci=95, scatter=False, color="black", ax=ax[k],
+                line_kws=dict(linewidth=2, linestyle="--"), label=f"Overall (n = {len(sites)})")
+    ax[k].set_xlabel("Mean annual temperature, MAT (\u00b0C)")
+    ax[k].set_ylabel(lab)
+    ax[k].legend(loc="upper left", fontsize=9)
+ax[0].set_title("MAT vs. annual Rs")
+ax[1].set_title("MAT vs. ln(annual Rs)")
+fig.suptitle("Temperature and soil respiration (OLS lines with 95% confidence bands)")
+fig.tight_layout()
+fig.savefig("output_figures/fig3_mat_vs_rs.png", dpi=300)
+plt.close(fig)
 
 
-# --------------------------------------------------------------------------
-# 7. Q3: is the MAT-Rs correlation different between Forest and Grassland?
-# --------------------------------------------------------------------------
-banner("STEP 7. Q3: Compare correlations, Forest vs Grassland (two-tailed)")
+# =========================================================
+# 問題三：森林 vs 草地的 r 有沒有差
+# =========================================================
+print()
+print("=" * 60)
+print("研究問題 3")
+print("=" * 60)
 
-n_f, n_g = len(forest), len(grass)
-r1, _ = stats.pearsonr(forest["MAT"], forest["log_Rs"])
-r2, _ = stats.pearsonr(grass["MAT"], grass["log_Rs"])
-c1 = fisher_ci(r1, n_f)
-c2 = fisher_ci(r2, n_g)
-print(f"Forest    : n1 = {n_f}, r1 = {r1:.4f}, 95% CI [{c1[0]:.4f}, {c1[1]:.4f}]")
-print(f"Grassland : n2 = {n_g}, r2 = {r2:.4f}, 95% CI [{c2[0]:.4f}, {c2[1]:.4f}]")
+xf, yf = forest["MAT"].to_numpy(), forest["lnRs"].to_numpy()
+xg, yg = grass["MAT"].to_numpy(), grass["lnRs"].to_numpy()
+r1 = np.corrcoef(xf, yf)[0, 1]
+r2 = np.corrcoef(xg, yg)[0, 1]
+delta = r1 - r2
+print(f"森林 n1 = {len(xf)}, r1 = {r1:.4f}")
+print(f"草地 n2 = {len(xg)}, r2 = {r2:.4f}")
+print(f"差值 delta r = r1 - r2 = {delta:.4f}")
 
-z1, z2 = np.arctanh(r1), np.arctanh(r2)
-Z = (z1 - z2) / np.sqrt(1.0 / (n_f - 3) + 1.0 / (n_g - 3))
-p_Z = 2 * stats.norm.sf(abs(Z))
-print("\nH0: rho_forest = rho_grassland   |   H1: rho_forest != rho_grassland")
-print(f"  z1 = {z1:.4f}, z2 = {z2:.4f}")
-print(f"  Z = {Z:.4f}, two-tailed p = {fmt_p(p_Z)}")
-print(f"  Decision at alpha = {ALPHA}: {decision(p_Z)}")
+# 先抽森林 B 次，再抽草地 B 次
+rng = np.random.default_rng(SEED)
+r1_boot = np.zeros(B)
+r2_boot = np.zeros(B)
+for i in range(B):
+    idx = rng.integers(0, len(xf), len(xf))
+    r1_boot[i] = np.corrcoef(xf[idx], yf[idx])[0, 1]
+for i in range(B):
+    idx = rng.integers(0, len(xg), len(xg))
+    r2_boot[i] = np.corrcoef(xg[idx], yg[idx])[0, 1]
+d_boot = r1_boot - r2_boot
 
-banner("DONE. Figures are in ./output_figures/")
+c1 = np.percentile(r1_boot, [2.5, 97.5])
+c2 = np.percentile(r2_boot, [2.5, 97.5])
+cd = np.percentile(d_boot, [2.5, 97.5])
+print(f"森林 r1:  Bootstrap SE = {r1_boot.std(ddof=1):.3f}, 95% CI [{c1[0]:.3f}, {c1[1]:.3f}]")
+print(f"草地 r2:  Bootstrap SE = {r2_boot.std(ddof=1):.3f}, 95% CI [{c2[0]:.3f}, {c2[1]:.3f}]")
+print(f"delta r:  Bootstrap SE = {d_boot.std(ddof=1):.3f}, 95% CI [{cd[0]:.3f}, {cd[1]:.3f}]")
+
+# 雙尾 bootstrap p 值： p* = 2 * min( P(d* <= 0), P(d* >= 0) )
+p_star = 2 * min(np.mean(d_boot <= 0), np.mean(d_boot >= 0))
+p_star = min(p_star, 1)
+print(f"P(d* <= 0) = {np.mean(d_boot <= 0):.4f}, P(d* >= 0) = {np.mean(d_boot >= 0):.4f}")
+print(f"two-tailed bootstrap p* = {p_star:.3f}")
+if cd[0] > 0 or cd[1] < 0:
+    print("區間不含 0 -> 拒絕 H0: rho_森林 = rho_草地")
+else:
+    print("區間含 0 -> 無法拒絕 H0")
+
+
+# =========================================================
+# 一些其他統計數字
+# =========================================================
+print()
+print("=" * 60)
+print("其他統計數字")
+print("=" * 60)
+
+# 缺值比例：篩選到第 4 步之後，各生態系有多少紀錄沒有 Rs_annual
+miss = df_step4.groupby("Ecosystem_type")["Rs_annual"].apply(lambda s: s.isna().mean())
+print("第 4 步之後缺 Rs_annual 的比例:")
+print((miss * 100).round(1).to_string())
+
+# 北半球的比例
+lat = sites["lat"].dropna()
+print(f"有座標的樣區 {len(lat)} 個, 北半球佔 {(lat > 0).mean() * 100:.1f}%")
+
+# 重疊溫度範圍內，兩種生態系的年降水量
+ov = sites[(sites["MAT"] >= lo) & (sites["MAT"] <= hi)]
+print("重疊溫度範圍內 MAP 中位數 (mm):")
+print(ov.groupby("eco")["MAP"].median().round(0).to_string())
+tmp = ov.dropna(subset=["MAP"])
+print(f"MAP 跟 ln(Rs) 的相關 r = {np.corrcoef(tmp['MAP'], tmp['lnRs'])[0, 1]:.2f} (n = {len(tmp)})")
+
+print()
+print("END")
