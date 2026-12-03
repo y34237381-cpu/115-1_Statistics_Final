@@ -11,7 +11,7 @@ SRDB v5（Jian et al., 2021），NASA ORNL DAAC，DOI: 10.3334/ORNLDAAC/1827
 
 ## 檔案
 - `analysis.py`：完整分析程式
-- `output_figures/`：程式產生的四張圖
+- `output_figures/`：程式產生的五張圖
 - `srdb-data-V5.csv`：原始資料
 
 ## 執行
