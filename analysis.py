@@ -254,6 +254,12 @@ if r_lo > 0 or r_hi < 0:
 else:
     print("區間含 0 -> 無法拒絕 H0")
 
+p_rq2 = 2 * min(np.mean(r_boot <= 0), np.mean(r_boot >= 0))
+print(f"RQ2 two-tailed bootstrap p* = {p_rq2:.4f} (若為 0 則代表 p* < {2/B:.4f})")
+
+rho_all, p_rho_all = stats.spearmanr(x, y)
+print(f"RQ2 Spearman rho = {rho_all:.3f} (p = {p_rho_all:.3g})")
+
 # 每高 1 度，Rs 多幾 %：ln(Rs) 對 MAT 做 OLS
 fit = stats.linregress(x, y)
 print(f"OLS 斜率 = {fit.slope:.4f}  -> 每高 1 度約增 {(np.exp(fit.slope) - 1) * 100:.1f}%")
@@ -262,26 +268,68 @@ for eco in eco_list:
     f2 = stats.linregress(sub["MAT"], sub["lnRs"])
     print(f"   {eco}: 斜率 = {f2.slope:.4f} -> 每度約增 {(np.exp(f2.slope) - 1) * 100:.1f}%")
 
-# 散點圖 + OLS 線
-fig, ax = plt.subplots(1, 2, figsize=(12, 5.2))
-for k, (v, lab) in enumerate([("Rs", "Annual Rs (g C m$^{-2}$ yr$^{-1}$)"), ("lnRs", "ln(Annual Rs)")]):
-    for eco in eco_list:
-        sub = sites[sites["eco"] == eco]
-        sns.regplot(data=sub, x="MAT", y=v, ci=95, color=color[eco], ax=ax[k],
-                    scatter_kws=dict(s=22, alpha=0.55), line_kws=dict(linewidth=2),
-                    label=f"{eco} (n = {len(sub)})")
-    sns.regplot(data=sites, x="MAT", y=v, ci=95, scatter=False, color="black", ax=ax[k],
-                line_kws=dict(linewidth=2, linestyle="--"), label=f"Overall (n = {len(sites)})")
-    ax[k].set_xlabel("Mean annual temperature, MAT (\u00b0C)")
-    ax[k].set_ylabel(lab)
-    ax[k].legend(loc="upper left", fontsize=9)
-ax[0].set_title("MAT vs. annual Rs")
-ax[1].set_title("MAT vs. ln(annual Rs)")
-fig.suptitle("Temperature and soil respiration (OLS lines with 95% confidence bands)")
+# =========================================================
+# Overall 全球整體趨勢
+# =========================================================
+fig, ax = plt.subplots(1, 2, figsize=(12, 5.0))
+
+# 左圖：全部樣區 MAT vs. 原始 Rs
+ax[0].scatter(sites["MAT"], sites["Rs"], s=18, alpha=0.45, color="black", edgecolors="none",
+              label=f"All sites (n = {len(sites)})")
+ax[0].set_title("Overall: MAT vs. annual Rs")
+ax[0].set_xlabel("Mean annual temperature, MAT (\u00b0C)")
+ax[0].set_ylabel("Annual Rs (g C m$^{-2}$ yr$^{-1}$)")
+ax[0].legend(loc="upper left", fontsize=9)
+
+# 右圖：全部樣區 MAT vs. ln(Rs)
+sns.regplot(data=sites, x="MAT", y="lnRs", ci=95, ax=ax[1],
+            scatter_kws=dict(color="black", s=18, alpha=0.45, edgecolors="none"),
+            line_kws=dict(color="#D32F2F", linewidth=2.2),
+            label=f"OLS fit (n = {len(sites)})")
+ax[1].set_ylim(4.5, 8.2)
+ax[1].set_title("Overall: MAT vs. ln(annual Rs)")
+ax[1].set_xlabel("Mean annual temperature, MAT (\u00b0C)")
+ax[1].set_ylabel("ln(Annual Rs)")
+ax[1].legend(loc="upper left", fontsize=9)
+
+fig.suptitle("Global relationship between temperature and soil respiration (Overall)")
 fig.tight_layout()
-fig.savefig("output_figures/fig3_mat_vs_rs.png", dpi=300)
+fig.savefig("output_figures/fig3_mat_vs_rs_overall.png", dpi=300)
 plt.close(fig)
 
+
+# =========================================================
+# 森林 vs 草地分組比較
+# =========================================================
+fig, ax = plt.subplots(1, 2, figsize=(12, 5.0))
+
+# 左圖：分生態系 MAT vs. 原始 Rs
+for eco in eco_list:
+    sub = sites[sites["eco"] == eco]
+    ax[0].scatter(sub["MAT"], sub["Rs"], s=18, alpha=0.45, color=color[eco], edgecolors="none",
+                  label=f"{eco} (n = {len(sub)})")
+ax[0].set_title("By ecosystem: MAT vs. annual Rs")
+ax[0].set_xlabel("Mean annual temperature, MAT (\u00b0C)")
+ax[0].set_ylabel("Annual Rs (g C m$^{-2}$ yr$^{-1}$)")
+ax[0].legend(loc="upper left", fontsize=9)
+
+# 右圖：分生態系 MAT vs. ln(Rs)
+for eco in eco_list:
+    sub = sites[sites["eco"] == eco]
+    sns.regplot(data=sub, x="MAT", y="lnRs", ci=95, color=color[eco], ax=ax[1],
+                scatter_kws=dict(s=18, alpha=0.35, edgecolors="none"),
+                line_kws=dict(linewidth=2.2),
+                label=f"{eco} (n = {len(sub)})")
+ax[1].set_ylim(4.5, 8.2)
+ax[1].set_title("By ecosystem: MAT vs. ln(annual Rs)")
+ax[1].set_xlabel("Mean annual temperature, MAT (\u00b0C)")
+ax[1].set_ylabel("ln(Annual Rs)")
+ax[1].legend(loc="upper left", fontsize=9)
+
+fig.suptitle("Temperature sensitivity comparison between forest and grassland")
+fig.tight_layout()
+fig.savefig("output_figures/fig5_mat_vs_rs_ecosystem.png", dpi=300)
+plt.close(fig)
 
 # =========================================================
 # 問題三：森林 vs 草地的 r 有沒有差
@@ -329,6 +377,9 @@ if cd[0] > 0 or cd[1] < 0:
 else:
     print("區間含 0 -> 無法拒絕 H0")
 
+rho1, p_rho1 = stats.spearmanr(xf, yf)
+rho2, p_rho2 = stats.spearmanr(xg, yg)
+print(f"RQ3 Spearman: 森林 rho_1 = {rho1:.3f} (p = {p_rho1:.3g}), 草地 rho_2 = {rho2:.3f} (p = {p_rho2:.3g})")
 
 # =========================================================
 # 一些其他統計數字
